@@ -45,7 +45,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - 新客户端接入时缓存的关键帧可能已过期（15456 只复用 1.5s 内的 IDR），此时发
  *   `VIDEO_ENCODER_RESET(0x1800B)`（空 payload、不加密）让手机重新产一帧（见 [requestKeyframe]）；
  * - 静止补帧看门狗：CarWith 是 damage-driven 的，长时间无帧时逐级升级到**重开编码器**，
- *   否则预览就停在首帧（见 [idleWatchdogLoop]）；
+ *    否则预览就停在首帧（见 [idleWatchdogLoop]）。升级**有上限**：静止时一轮阶梯走完就进
+ *    冷却 —— 请一次帧就是让手机重建一次 MediaCodec，无限戳下去会把手机侧 CarWith 直接卡死；
  * - 解密/组帧一旦失败就**整轮重连**：那种状态下继续转发只会把错位的字节当成画面。
  *
  * 触摸（可选能力，见 [sendTouch]）：走另一条已经连着的 **CTRL 9340**，与 CMD 同一套
@@ -94,8 +95,15 @@ class CarWithSource(
         /** 单路拨号超时。 */
         private const val CONNECT_TIMEOUT_MS = 3_000
 
-        /** 整轮失败后的重试间隔（CarWith 未启动时就是 1s 一次地试）。 */
+        /** 整轮失败后的重试间隔基数（CarWith 未启动时按连续失败次数指数放大，见 [dialRetryDelayMs]）。 */
         private const val RETRY_DELAY_MS = 1_000L
+
+        /** 重拨退避的上限与最大翻倍次数：连续失败越久，越该让手机侧安静一会儿。 */
+        private const val DIAL_BACKOFF_MAX_MS = 8_000L
+        private const val DIAL_BACKOFF_MAX_SHIFT = 3
+
+        /** 会话撑过这么久就算成功一轮，拨号退避清零。 */
+        private const val SESSION_STABLE_MS = 15_000L
 
         /** VIDEO 心跳间隔：CarWith 以"1s 内有没有心跳"判断对端还在不在。 */
         private const val HEARTBEAT_INTERVAL_MS = 1_000L
@@ -119,21 +127,57 @@ class CarWithSource(
         private const val REFRESH_ESCALATE_MS = 700L
 
         /**
-         * 静止期补帧的整轮周期。
+         * 静止期补帧的整轮周期**下限**。
          *
          * 重开编码器要让手机重建 MediaCodec（约 130ms），不能一秒好几次；2s 足够让画面
-         * 跟上现实，也把静止时的额外码率/功耗定在可接受的范围。
+         * 跟上现实，也把静止时的额外码率/功耗定在可接受的范围。阶梯每走一轮翻倍，
+         * 见 [idleRefreshIntervalMs]。
          */
         private const val IDLE_REFRESH_INTERVAL_MS = 2_000L
 
+        /** 静止补帧整轮周期的上限（翻倍到这里为止）。 */
+        private const val IDLE_REFRESH_INTERVAL_MAX_MS = 8_000L
+
         /**
-         * VIDEO 读线程活性上限：这么久一个字节都没读进来就判定读线程卡死。
+         * 一个静止期内允许的补帧轮数（一轮 = 一次 `VIDEO_ENCODER_RESET` + 一次重开编码器）。
          *
-         * 手机侧是"一直在推"的（实测静止补帧期间车机编码器仍以 ~18fps 出帧，socket
-         * Recv-Q 一路堆到 1MB 以上），所以"冰住的读线程"与"没有画面"必须分开看：
-         * 前者只能靠拆掉本轮重建，后者才该发补帧请求。
+         * 必须有上限：手机画面静止时它**一帧也不编**，我们请多少次，它就要重建多少次编码器。
+         * 这里曾写成“静止就每 2s 无限升级下去”，一分钟即二三十次 MediaCodec 重建，手机侧
+         * CarWith 被直接戳死在界面上（只能强杀插件才恢复）。静止时的“最后一帧”本来就是现状，
+         * 请两轮都拿不到新帧说明手机此刻不打算发，继续猛戳只有坏处。
+         */
+        private const val IDLE_ESCALATE_ROUNDS = 2
+
+        /** 阶梯走完后的冷却基数/上限（每走完一次翻倍，收到任何新帧立即清零）。 */
+        private const val IDLE_COOLDOWN_BASE_MS = 30_000L
+        private const val IDLE_COOLDOWN_MAX_MS = 5 * 60_000L
+
+        /**
+         * VIDEO 通道沉默判据：这么久一个字节都没读进来，**且我们已经在静止期主动要过帧**，
+         * 才判定链路停摆。
+         *
+         * 关键前提是“手机此刻应该还在推”，它只在手机画面在动时成立：CarWith 的编码器是
+         * damage-driven 的，画面静止时一个字节都不发。曾经这里只看“6s 没字节”就 closeAll，
+         * 于是静止画面变成每 6~7s 一轮“拆连接 + 重拨七路 + 重新握手 + 手机重建编码器与虚拟屏”
+         * 的自建风暴 —— 现场就是开启约一分钟后 CarWith 界面卡死。
          */
         private const val VIDEO_READ_STALL_MS = 6_000L
+
+        /**
+         * 强制重建整轮会话的最小间隔。
+         *
+         * 一轮重建对手机是全套代价（七路重连 + 认证握手 + MediaCodec/虚拟屏重建）。连环重建
+         * 不但救不回链路，本身就是把 CarWith 往死里拖的那只手。
+         */
+        private const val REBUILD_MIN_INTERVAL_MS = 30_000L
+
+        /**
+         * “读不到字节”这类判据连续允许强制重建的次数，超过就停手。
+         *
+         * 只约束**可能只是手机静止**的判据；CMD 写被 socket 钉住是确定的链路死亡，
+         * 只受 [REBUILD_MIN_INTERVAL_MS] 约束（不拆就永远恢复不了）。
+         */
+        private const val STALL_REBUILD_MAX_TIMES = 3
 
         /** CMD 写卡在 socket 上的判定上限（写线程被 socket 反压钉住时整轮收尾都会作废）。 */
         private const val CMD_WRITE_STALL_MS = 3_000L
@@ -204,9 +248,42 @@ class CarWithSource(
     /** 独立体检线程：只读标志位 + 打日志，不参与任何协议逻辑。 */
     private var monitor: Thread? = null
 
-    /** 上一次发补帧请求（重置或重开编码器）的时刻，用于 [IDLE_REFRESH_INTERVAL_MS] 限流。 */
+    /** 上一次发补帧请求（重置或重开编码器）的时刻，用于 [idleRefreshIntervalMs] 限流。 */
     @Volatile
     private var lastRefreshAtMs = 0L
+
+    /**
+     * 本次静止期已走完的补帧轮数（上限见 [IDLE_ESCALATE_ROUNDS]）。
+     *
+     * 它同时是“读不到字节”能否判死的门槛：还是 0 说明我们连一帧都没主动要过，此刻的沉默
+     * 只可能是手机画面静止，不是链路卡死。
+     */
+    @Volatile
+    private var idleRounds = 0
+
+    /** 静止补帧冷却终点：阶梯走完后期间完全不碰手机编码器（0 = 不冷却）。 */
+    @Volatile
+    private var idleCoolDownUntilMs = 0L
+
+    /** 冷却时长：每走完一次阶梯翻倍，收到新帧清零。 */
+    @Volatile
+    private var idleCooldownMs = IDLE_COOLDOWN_BASE_MS
+
+    /** 上一次收到帧的时刻快照；与 [lastFrameAtMs] 不等就说明静止期已经结束。 */
+    @Volatile
+    private var quietAnchorFrameAtMs = 0L
+
+    /** 连续强制重建整轮会话的次数（读到任何字节即清零）与上一次的时刻。 */
+    @Volatile
+    private var rebuildCount = 0
+    @Volatile
+    private var lastRebuildAtMs = 0L
+
+    // ---- 取证计数：下次现场要能一眼看出“是我们把手机戳死的，还是手机自己不动” ----
+    @Volatile
+    private var resetSentCount = 0L
+    @Volatile
+    private var encoderRestartCount = 0L
 
     /** 本轮 VIDEO socket：看门狗判定读线程卡死时要能强拆它。 */
     @Volatile
@@ -355,7 +432,9 @@ class CarWithSource(
         keyframePending = false
         // 这条消息在手机上要求 payload 为空且**不加密**：走 send() 会被 AES/PKCS7 填成
         // 16 字节密文，手机直接忽略 —— 这正是"请 IDR 一直没反应"的原因之一。
-        runCatching { writer.sendEmptyPlain(CarLifeProtocol.CMD_VIDEO_ENCODER_RESET) }
+        if (runCatching { writer.sendEmptyPlain(CarLifeProtocol.CMD_VIDEO_ENCODER_RESET) }.isSuccess) {
+            resetSentCount++
+        }
         lastKeyframeRequestAtMs = now
     }
 
@@ -573,13 +652,24 @@ class CarWithSource(
 
     // ---------------------------------------------------------------- supervisor
 
+    /**
+     * supervisor 主循环：拨号 → 会话 → 断开 → 再拨。
+     *
+     * 重拨间隔按连续失败次数指数放大（见 [dialRetryDelayMs]）：CarWith 没起来时一秒一次猛拨
+     * 七路，会把手机一次次拖回它自己的"连接中"流程 —— 手机侧以"七路都被拨过"为启动信号，
+     * 我们拨得越急，它越没机会稳定下来。
+     */
     private fun supervise() {
+        var failStreak = 0
         while (running) {
             val channels = dialAll()
             if (channels == null) {
-                if (!sleepWhileRunning(RETRY_DELAY_MS)) break
+                val delayMs = dialRetryDelayMs(++failStreak)
+                warnThrottled("CarWith 七路拨不通（连续 $failStreak 次），${delayMs / 1000}s 后重拨")
+                if (!sleepWhileRunning(delayMs)) break
                 continue
             }
+            val sessionStartedAt = SystemClock.elapsedRealtime()
             try {
                 runSession(channels)
             } catch (t: Throwable) {
@@ -592,9 +682,25 @@ class CarWithSource(
                 // 一轮会话结束：握手状态作废（supervisor 随后会重连，连上会再回调 onLinked）。
                 onDisconnected()
             }
-            if (!sleepWhileRunning(RETRY_DELAY_MS)) break
+            // 撑过稳定期的会话算成功一轮：清零退避，下次真断了还是 1s 就重拨。
+            val heldMs = SystemClock.elapsedRealtime() - sessionStartedAt
+            failStreak = if (heldMs >= SESSION_STABLE_MS) 0 else failStreak + 1
+            val delayMs = dialRetryDelayMs(failStreak)
+            if (failStreak > 0) {
+                warnThrottled("CarWith 会话连续 $failStreak 轮短命（本轮 ${heldMs}ms），${delayMs / 1000}s 后重拨")
+            }
+            if (!sleepWhileRunning(delayMs)) break
         }
         running = false
+    }
+
+    /** 重拨间隔：连续失败越多退得越远，封顶 [DIAL_BACKOFF_MAX_MS]。 */
+    private fun dialRetryDelayMs(failStreak: Int): Long {
+        var delay = RETRY_DELAY_MS
+        repeat(failStreak.coerceAtMost(DIAL_BACKOFF_MAX_SHIFT)) {
+            delay = (delay * 2).coerceAtMost(DIAL_BACKOFF_MAX_MS)
+        }
+        return delay
     }
 
     /** 依次拨七路；任一路失败则关掉已连的、返回 null（下一轮整体重来）。 */
@@ -639,6 +745,9 @@ class CarWithSource(
         lastConfig = null
         lastFrameAtMs = 0L
         lastRefreshAtMs = 0L
+        // 新一轮会话：静止补帧阶梯从头走。rebuildCount 与冷却**跨会话保留** ——
+        // 它们防的正是"连着好几轮都这样猛戳手机"。
+        resetQuietLadder(0L)
         lastVideoReadAtMs = 0L
         videoSocket = video
         synchronized(loggedUnknownCmds) { loggedUnknownCmds.clear() }
@@ -772,6 +881,8 @@ class CarWithSource(
             val read = input.read(chunk)
             if (read <= 0) throw IOException("CarWith VIDEO 通道 EOF")
             lastVideoReadAtMs = SystemClock.elapsedRealtime()
+            // 手机又发字节了：链路是活的，强制重建的连续计数归零（见 [STALL_REBUILD_MAX_TIMES]）。
+            if (rebuildCount != 0) rebuildCount = 0
             videoBytes += read
             buffer.append(chunk, 0, read)
             if (buffer.length > MAX_BUFFER_BYTES) {
@@ -966,23 +1077,30 @@ class CarWithSource(
     private fun restartEncoder(): Boolean {
         val writer = keyframeWriter ?: return false
         val action = activeSession?.requestEncoderRestart() ?: return false
-        return runCatching { writer.send(action.type, action.payload) }.isSuccess
+        val sent = runCatching { writer.send(action.type, action.payload) }.isSuccess
+        if (sent) encoderRestartCount++
+        return sent
     }
 
     /**
      * 静止补帧 + 活性看门狗（每 [IDLE_CHECK_INTERVAL_MS] 一轮）。
      *
      * 两件独立的事，顺序不能变：
-     * 1. **活性**（[enforceLiveness]）：会话在、手机一直在推流，而 VIDEO 读线程长时间一个字节
-     *    都没读进来 —— 这是"预览冻死"最硬的判据，只能拆掉本轮重建；
+     * 1. **活性**（[enforceLiveness]）：我们已经在静止期主动要过帧，VIDEO 却长时间一个字节
+     *    都没读到 —— 这才叫链路停摆，只能拆掉本轮重建；
      * 2. **补帧**：链路正常但画面静止时先发 `VIDEO_ENCODER_RESET(0x1800B)`，
-     *    [REFRESH_ESCALATE_MS] 后仍无新帧就 [restartEncoder]。
+     *    [REFRESH_ESCALATE_MS] 后仍无新帧就 [restartEncoder]；一次打扰算一轮，
+     *    **轮数有上限**（[IDLE_ESCALATE_ROUNDS]），走完就进冷却，本静止期内不再戳手机。
      *
      * 次序与限流都很要紧：重开编码器会让手机重建 MediaCodec，**刚收到正常帧时绝不能做**。
      * 这里曾经写成"只要不在升级窗口就重开编码器"，结果首帧到达 40ms 后就把手机的编码器
      * 强拆了一次，整条视频流随即僵死（手机继续编码、我们再也读不到）。
+     * 限流后来写成"静止就每 [IDLE_REFRESH_INTERVAL_MS] 一轮、无限走下去"，又一个新坑：
+     * 静止画面下每分钟几十次编码器重建，手机侧 CarWith 直接卡死（只能强杀插件）——
+     * 所以下面每一步都带轮数上限与翻倍间隔。
      */
     private fun idleWatchdogLoop() {
+        // 本次静止期"等上一次请求兑现"的起点；0 = 没有挂着的请求
         var attemptAtMs = 0L
         while (running) {
             sleepQuietly(IDLE_CHECK_INTERVAL_MS)
@@ -996,16 +1114,37 @@ class CarWithSource(
             val last = lastFrameAtMs
             if (last == 0L) continue
 
-            // 上一轮请求已经兑现（有新帧了）：这一轮什么都不做，等下一次静止。
+            // 收到过新帧 = 静止期已经结束（手机画面在动）：阶梯与冷却全部归零。
+            if (last != quietAnchorFrameAtMs) resetQuietLadder(last)
+            // 上一轮请求已经兑现（同一个静止期内补到了帧）：这一轮什么都不做，等下一次静止。
             if (attemptAtMs != 0L && last >= attemptAtMs) attemptAtMs = 0L
-            // 整轮周期限流：重开编码器不能一秒好几次。
-            if (now - lastRefreshAtMs < IDLE_REFRESH_INTERVAL_MS) continue
+            if (now < idleCoolDownUntilMs) continue
+            // 整轮限流：轮数越多间隔越长（重开编码器不能一秒好几次，静止画面更不需要一秒一次）。
+            if (now - lastRefreshAtMs < idleRefreshIntervalMs()) continue
+
+            // 轮数上限必须放在两个分支**之前**：画面真的静止时 lastFrameAtMs 一直不动，
+            // 挂在请求上的 attemptAtMs 也就永远归不了零 —— 若只在 attemptAtMs==0 那一支查上限，
+            // idleRounds 会停在 1，升级分支（重开编码器）就能每隔一个限流间隔无限跑下去，
+            // 又变成"每几秒重建一次手机编码器"的卡死风暴。
+            if (idleRounds >= IDLE_ESCALATE_ROUNDS) {
+                // 请过两轮还是不肯发：继续戳只会把手机拖死。进冷却，等画面真的动起来
+                //（任何新帧都会归零阶梯），或由 [enforceLiveness] 按它自己的限流重建一轮。
+                idleCoolDownUntilMs = now + idleCooldownMs
+                idleCooldownMs = (idleCooldownMs * 2).coerceAtMost(IDLE_COOLDOWN_MAX_MS)
+                onLog(
+                    "CarWith 静止 ${(now - last) / 1000}s、已补帧 $idleRounds 轮仍无新帧："
+                        // 冷却时长用的是刚刚定下的那个值，不是翻倍后的下一个
+                        + "${(idleCoolDownUntilMs - now) / 1000}s 内不再打扰手机编码器"
+                )
+                continue
+            }
 
             if (attemptAtMs == 0L) {
                 // 真的静下来了才值得打扰手机；刚刚出过帧就直接退出去。
                 if (now - last < IDLE_KEYFRAME_AFTER_MS) continue
                 lastRefreshAtMs = now
                 attemptAtMs = now
+                idleRounds++
                 logVideoDiagnostics("静止补帧")
                 requestKeyframe()
                 continue
@@ -1014,25 +1153,55 @@ class CarWithSource(
             if (now - attemptAtMs < REFRESH_ESCALATE_MS) continue
             lastRefreshAtMs = now
             attemptAtMs = now
+            idleRounds++
             logVideoDiagnostics("静止补帧（升级：重开编码器）")
             if (!restartEncoder()) Log.w(TAG, "静止补帧：重开编码器被拒（会话未就绪）")
         }
     }
 
     /**
+     * 收到新帧：静止期结束，把补帧阶梯与冷却全部恢复成"第一轮 + 不冷却"。
+     *
+     * @param frameAtMs 本次作为基准的 [lastFrameAtMs] 快照
+     */
+    private fun resetQuietLadder(frameAtMs: Long) {
+        quietAnchorFrameAtMs = frameAtMs
+        idleRounds = 0
+        idleCooldownMs = IDLE_COOLDOWN_BASE_MS
+        idleCoolDownUntilMs = 0L
+    }
+
+    /** 静止补帧的整轮间隔：随已走轮数翻倍，封顶 [IDLE_REFRESH_INTERVAL_MAX_MS]。 */
+    private fun idleRefreshIntervalMs(): Long {
+        var interval = IDLE_REFRESH_INTERVAL_MS
+        repeat(idleRounds) { interval = (interval * 2).coerceAtMost(IDLE_REFRESH_INTERVAL_MAX_MS) }
+        return interval
+    }
+
+    /**
      * 会话活性检查：任何一条阻塞读/写卡住都必须在这里被拆掉。
+     *
+     * 两条判据的可信度完全不同，所以限流也不同："读不到字节"可能只是手机画面静止，
+     * 必须先看阶梯是否已经走过（[idleRounds]）并受次数上限约束；"CMD 写被钉住"则是确定的
+     * 链路死亡（不拆就永远恢复不了），只受最小间隔约束。
      *
      * @return true 表示本轮已经做了破坏性处理（拆会话），调用方不要再发补帧请求
      */
     private fun enforceLiveness(now: Long): Boolean {
-        // 1) VIDEO 读线程：手机一直在灌流，我们却长时间读不到任何字节。
+        // 1) VIDEO 通道：已经在静止期主动要过帧，手机却一个字节都不回。
+        //    idleRounds == 0 时**不能**判死 —— 那正是画面静止、手机本来就不发的情况，
+        //    把它当卡死就会变成每 6s 一轮拆会话 + 重拨七路的重建风暴。
         val socket = videoSocket
         val lastRead = lastVideoReadAtMs
-        if (socket != null && lastRead != 0L && activeSession?.started == true) {
+        if (socket != null && lastRead != 0L && idleRounds > 0 && activeSession?.started == true) {
             val idle = now - lastRead
             if (idle >= VIDEO_READ_STALL_MS) {
-                dumpCarWithThreads("VIDEO 读线程 ${idle}ms 未读到字节（手机侧仍在推流）")
-                onLog("CarWith 视频读线程疑似卡死（${idle}ms 无数据），强制重建会话")
+                if (!acquireRebuildSlot(now, "VIDEO ${idle / 1000}s 无字节（已请过 $idleRounds 轮帧）", capped = true)) {
+                    // 不许重建：继续走下面的补帧逻辑，由阶梯自己限流，别把手机越拖越死。
+                    return false
+                }
+                dumpCarWithThreads("VIDEO 读线程 ${idle}ms 未读到字节（已主动请帧仍无回应）")
+                onLog("CarWith 视频通道疑似停摆（${idle}ms 无数据），强制重建会话")
                 // 关掉它会让阻塞中的 read 抛异常，supervisor 随即重连。
                 runCatching { socket.close() }
                 // 拆会话前的几轮里不要再重复报同一件事。
@@ -1044,12 +1213,40 @@ class CarWithSource(
         //    （含 closeAll）钉死，而且在释放前任何补帧请求也发不出去。
         val writing = keyframeWriter?.writeStartedAtMs ?: 0L
         if (writing != 0L && now - writing >= CMD_WRITE_STALL_MS) {
+            if (!acquireRebuildSlot(now, "CMD 写 ${now - writing}ms 未完成", capped = false)) return false
             dumpCarWithThreads("CMD 写 ${now - writing}ms 未完成（对端可能不读 7240）")
             onLog("CarWith CMD 写入卡死（${now - writing}ms），强制重建会话")
             closeAll()
             return true
         }
         return false
+    }
+
+    /**
+     * 强制重建的限流闸门：一轮重建 = 七路重拨 + 认证握手（含 RSA 密钥对）+ 手机重建编码器。
+     *
+     * 放行时计数并返回 true（调用方去拆）；被拦下时只留一条日志。手机侧已经因为我们连环
+     * 重建而卡住时，"再拆一轮"是最容易把事情做绝的选择，所以这里宁可不拆。
+     *
+     * @param capped true = 还受 [STALL_REBUILD_MAX_TIMES] 约束（判据可能只是手机静止）；
+     *               false = 只受 [REBUILD_MIN_INTERVAL_MS] 约束（判据确定是链路死亡）
+     */
+    private fun acquireRebuildSlot(now: Long, reason: String, capped: Boolean): Boolean {
+        if (now - lastRebuildAtMs < REBUILD_MIN_INTERVAL_MS) {
+            Log.d(
+                TAG,
+                "强制重建被限流（$reason）：距上次重建 ${now - lastRebuildAtMs}ms < " +
+                    "${REBUILD_MIN_INTERVAL_MS}ms",
+            )
+            return false
+        }
+        if (capped && rebuildCount >= STALL_REBUILD_MAX_TIMES) {
+            warnThrottled("CarWith 已连续强制重建 $rebuildCount 次仍无画面（$reason）：停止重建，等手机侧新画面")
+            return false
+        }
+        rebuildCount++
+        lastRebuildAtMs = now
+        return true
     }
 
     /**
@@ -1070,13 +1267,23 @@ class CarWithSource(
             val readAgo = if (lastVideoReadAtMs == 0L) -1L else now - lastVideoReadAtMs
             val frameAgo = if (lastFrameAtMs == 0L) -1L else now - lastFrameAtMs
             val writing = keyframeWriter?.writeStartedAtMs ?: 0L
+            // 手机侧卡死时首先要看的就是这一行：阶梯/冷却/重建/请帧计数能直接区分
+            // "我们把手机戳死了"（几个计数在飞涨）与"手机自己不发帧"（计数不动、读空闲长大）。
             Log.d(
                 TAG,
                 "monitor#$tick：握手完成=$started，读空闲 ${readAgo}ms，帧空闲 ${frameAgo}ms，" +
                     "读入 ${videoBytes / 1024}KB，媒体帧 $videoMediaFrames，AU $videoAus，" +
-                    "CMD 在写=${if (writing == 0L) 0 else now - writing}ms",
+                    "CMD 在写=${if (writing == 0L) 0 else now - writing}ms，" +
+                    "补帧阶梯 $idleRounds/$IDLE_ESCALATE_ROUNDS（冷却余 ${
+                        (idleCoolDownUntilMs - now).coerceAtLeast(0L)
+                    }ms），强制重建 $rebuildCount 次，" +
+                    "RESET $resetSentCount 次/重开编码器 $encoderRestartCount 次",
             )
-            if (started && readAgo >= MONITOR_DUMP_AFTER_MS) {
+            // 静止画面下读空闲同样会一直长大（手机就是不发），那不是卡死：只有阶梯走完、
+            // 我们主动请过帧仍无回应，才值得打一次全线程栈（并且已经进了冷却就别再反复打）。
+            if (started && readAgo >= MONITOR_DUMP_AFTER_MS &&
+                idleRounds >= IDLE_ESCALATE_ROUNDS && now >= idleCoolDownUntilMs
+            ) {
                 dumpCarWithThreads("体检：VIDEO 读空闲 ${readAgo}ms，帧空闲 ${frameAgo}ms")
             }
             if (writing != 0L && now - writing >= CMD_WRITE_STALL_MS) {
